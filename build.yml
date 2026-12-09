@@ -1,0 +1,777 @@
+name: Compilar AutoBuild
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.4.0'
+
+      - name: Criar arquivos do projeto
+        run: |
+          mkdir -p proj && cd proj
+          mkdir -p libs src/main/resources src/main/java/com/example/autobuild
+          cat > settings.gradle <<'AUTOBUILD_EOF'
+          pluginManagement {
+              repositories {
+                  maven { url = 'https://maven.fabricmc.net/' }
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+
+          rootProject.name = 'autobuild'
+          AUTOBUILD_EOF
+          cat > gradle.properties <<'AUTOBUILD_EOF'
+          org.gradle.jvmargs=-Xmx2G
+          org.gradle.parallel=true
+
+          # Minecraft 26.1.1 (sem ofuscação -> Loom "net.fabricmc.fabric-loom", sem mappings)
+          minecraft_version=26.1.1
+          loader_version=0.18.4
+          loom_version=1.15-SNAPSHOT
+          fabric_version=0.145.4+26.1.1
+
+          mod_version=1.0.0
+          maven_group=com.example.autobuild
+          archives_base_name=autobuild
+          AUTOBUILD_EOF
+          cat > build.gradle <<'AUTOBUILD_EOF'
+          plugins {
+              id 'net.fabricmc.fabric-loom' version "${loom_version}"
+              id 'maven-publish'
+          }
+
+          version = project.mod_version
+          group = project.maven_group
+
+          base {
+              archivesName = project.archives_base_name
+          }
+
+          repositories {
+              mavenCentral()
+          }
+
+          dependencies {
+              minecraft "com.mojang:minecraft:${project.minecraft_version}"
+
+              implementation "net.fabricmc:fabric-loader:${project.loader_version}"
+              implementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
+
+              // Litematica e MaLiLib: coloque os .jar de 26.1.x na pasta "libs/"
+              //   litematica-fabric-26.1.2-0.27.x.jar  (serve para 26.1 / 26.1.1 / 26.1.2)
+              //   malilib-fabric-26.1.x-0.28.x.jar
+              compileOnly fileTree(dir: 'libs', include: ['*.jar'])
+              localRuntime fileTree(dir: 'libs', include: ['*.jar'])
+          }
+
+          processResources {
+              inputs.property "version", project.version
+              filesMatching("fabric.mod.json") {
+                  expand "version": project.version
+              }
+          }
+
+          tasks.withType(JavaCompile).configureEach {
+              options.release = 25
+              options.encoding = 'UTF-8'
+          }
+
+          java {
+              withSourcesJar()
+              sourceCompatibility = JavaVersion.VERSION_25
+              targetCompatibility = JavaVersion.VERSION_25
+          }
+          AUTOBUILD_EOF
+          cat > src/main/resources/fabric.mod.json <<'AUTOBUILD_EOF'
+          {
+            "schemaVersion": 1,
+            "id": "autobuild",
+            "version": "${version}",
+            "name": "AutoBuild para Litematica",
+            "description": "Coloca automaticamente os blocos da construção do Litematica usando os itens do seu inventário e avisa quando faltar algum bloco.",
+            "authors": ["Você"],
+            "license": "MIT",
+            "environment": "client",
+            "entrypoints": {
+              "client": ["com.example.autobuild.AutoBuildClient"]
+            },
+            "depends": {
+              "fabricloader": ">=0.18.4",
+              "fabric-api": "*",
+              "minecraft": "~26.1.1",
+              "java": ">=25",
+              "litematica": "*",
+              "malilib": "*"
+            }
+          }
+          AUTOBUILD_EOF
+          cat > src/main/java/com/example/autobuild/AutoBuildClient.java <<'AUTOBUILD_EOF'
+          package com.example.autobuild;
+
+          import com.mojang.brigadier.Command;
+          import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.fabric.api.client.command.v2.ClientCommandManager;
+          import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
+          import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+          import net.minecraft.client.Minecraft;
+
+          /**
+           * Ponto de entrada do mod.
+           *
+           * Comandos (cliente):
+           *   /autobuild            -> abre o menu
+           *   /autobuild iniciar    -> começa a construir
+           *   /autobuild parar      -> para
+           */
+          public class AutoBuildClient implements ClientModInitializer {
+
+              /** O menu é aberto no próximo tick, para não ser fechado junto com a tela de chat. */
+              private static boolean openMenuNextTick = false;
+
+              @Override
+              public void onInitializeClient() {
+                  ClientTickEvents.END_CLIENT_TICK.register(client -> {
+                      if (openMenuNextTick) {
+                          openMenuNextTick = false;
+                          client.setScreen(new AutoBuildScreen());
+                      }
+                      AutoBuilder.INSTANCE.tick(client);
+                  });
+
+                  ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) ->
+                      dispatcher.register(
+                          ClientCommandManager.literal("autobuild")
+                              .executes(ctx -> {
+                                  openMenuNextTick = true;
+                                  return Command.SINGLE_SUCCESS;
+                              })
+                              .then(ClientCommandManager.literal("iniciar").executes(ctx -> {
+                                  AutoBuilder.INSTANCE.start(Minecraft.getInstance());
+                                  return Command.SINGLE_SUCCESS;
+                              }))
+                              .then(ClientCommandManager.literal("parar").executes(ctx -> {
+                                  AutoBuilder.INSTANCE.stop("Parado pelo jogador.");
+                                  return Command.SINGLE_SUCCESS;
+                              }))
+                      )
+                  );
+              }
+          }
+          AUTOBUILD_EOF
+          cat > src/main/java/com/example/autobuild/AutoBuilder.java <<'AUTOBUILD_EOF'
+          package com.example.autobuild;
+
+          import fi.dy.masa.litematica.data.DataManager;
+          import fi.dy.masa.litematica.schematic.placement.SchematicPlacement;
+          import fi.dy.masa.litematica.world.SchematicWorldHandler;
+          import fi.dy.masa.litematica.world.WorldSchematic;
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.client.multiplayer.ClientLevel;
+          import net.minecraft.client.player.LocalPlayer;
+          import net.minecraft.core.BlockPos;
+          import net.minecraft.core.Direction;
+          import net.minecraft.network.chat.Component;
+          import net.minecraft.world.InteractionHand;
+          import net.minecraft.world.InteractionResult;
+          import net.minecraft.world.entity.player.Inventory;
+          import net.minecraft.world.inventory.ClickType;
+          import net.minecraft.world.item.Item;
+          import net.minecraft.world.item.ItemStack;
+          import net.minecraft.world.item.Items;
+          import net.minecraft.world.level.block.AnvilBlock;
+          import net.minecraft.world.level.block.BedBlock;
+          import net.minecraft.world.level.block.ButtonBlock;
+          import net.minecraft.world.level.block.CraftingTableBlock;
+          import net.minecraft.world.level.block.DoorBlock;
+          import net.minecraft.world.level.block.FenceGateBlock;
+          import net.minecraft.world.level.block.LeverBlock;
+          import net.minecraft.world.level.block.LiquidBlock;
+          import net.minecraft.world.level.block.TrapDoorBlock;
+          import net.minecraft.world.level.block.state.BlockState;
+          import net.minecraft.world.phys.BlockHitResult;
+          import net.minecraft.world.phys.Vec3;
+          import net.minecraft.world.phys.shapes.CollisionContext;
+
+          import java.util.ArrayList;
+          import java.util.Comparator;
+          import java.util.LinkedHashMap;
+          import java.util.LinkedHashSet;
+          import java.util.List;
+          import java.util.Map;
+          import java.util.Set;
+
+          /**
+           * Lógica de construção automática.
+           *
+           * A cada ciclo: procura, ao alcance do jogador, posições onde o schematic do Litematica
+           * tem um bloco e o mundo real ainda não tem; pega o item no inventário, coloca o bloco
+           * (o próprio jogo consome o item) e, se o item não existir no inventário, registra o
+           * bloco como "faltando" para ser mostrado no menu e na barra de ação.
+           */
+          public class AutoBuilder {
+
+              public static final AutoBuilder INSTANCE = new AutoBuilder();
+
+              /** Alcance máximo de colocação, em blocos (o padrão do jogo em sobrevivência é 4.5). */
+              public static final double REACH = 4.5;
+
+              public SchematicPlacement selected;
+              public boolean running = false;
+              public int placedTotal = 0;
+              public String status = "Parado";
+
+              /** Itens necessários para terminar (quantidade total que ainda falta colocar). */
+              public final Map<Item, Integer> needed = new LinkedHashMap<>();
+              /** Itens que o jogador não tem em quantidade suficiente (necessário - inventário). */
+              public final Map<Item, Integer> missing = new LinkedHashMap<>();
+              /** Itens que travaram a construção agora, ao alcance do jogador. */
+              public final Set<Item> blockedNow = new LinkedHashSet<>();
+
+              public int blocksPerCycle = 1;
+              public int delayTicks = 2;
+
+              private int cooldown = 0;
+              private int refreshCooldown = 0;
+              private int warnCooldown = 0;
+
+              // ------------------------------------------------------------------ controle
+
+              public void select(SchematicPlacement placement, Minecraft mc) {
+                  this.selected = placement;
+                  DataManager.getSchematicPlacementManager().setSelectedSchematicPlacement(placement);
+                  this.placedTotal = 0;
+                  refreshCounts(mc);
+                  this.status = running ? status : "Estrutura selecionada: " + placement.getName();
+              }
+
+              public void start(Minecraft mc) {
+                  if (mc.player == null || mc.level == null) {
+                      return;
+                  }
+                  if (selected == null) {
+                      SchematicPlacement current = DataManager.getSchematicPlacementManager().getSelectedSchematicPlacement();
+                      if (current != null) {
+                          select(current, mc);
+                      }
+                  }
+                  if (selected == null) {
+                      message(mc, "Nenhuma estrutura selecionada. Abra /autobuild e escolha uma.");
+                      return;
+                  }
+                  running = true;
+                  status = "Construindo: " + selected.getName();
+                  refreshCounts(mc);
+                  message(mc, "AutoBuild iniciado: " + selected.getName());
+              }
+
+              public void stop(String reason) {
+                  running = false;
+                  status = reason;
+                  Minecraft mc = Minecraft.getInstance();
+                  message(mc, reason);
+              }
+
+              // ------------------------------------------------------------------ contagem
+
+              /** Conta o que ainda falta colocar na estrutura e compara com o inventário do jogador. */
+              public void refreshCounts(Minecraft mc) {
+                  needed.clear();
+                  missing.clear();
+                  if (selected == null || mc.level == null || mc.player == null) {
+                      return;
+                  }
+                  WorldSchematic schematicWorld = SchematicWorldHandler.getSchematicWorld();
+                  if (schematicWorld == null) {
+                      status = "Mundo do schematic indisponível (a estrutura está ativada no Litematica?)";
+                      return;
+                  }
+                  var box = selected.getEclosingBox(); // (sic) nome real no Litematica
+                  if (box == null) {
+                      return;
+                  }
+
+                  long volume = (long) (box.maxX - box.minX + 1) * (box.maxY - box.minY + 1) * (box.maxZ - box.minZ + 1);
+                  if (volume > 4_000_000L) {
+                      status = "Estrutura grande demais para contar os blocos (" + volume + ")";
+                      return;
+                  }
+
+                  ClientLevel level = mc.level;
+                  BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+                  for (int y = box.minY; y <= box.maxY; y++) {
+                      for (int z = box.minZ; z <= box.maxZ; z++) {
+                          for (int x = box.minX; x <= box.maxX; x++) {
+                              pos.set(x, y, z);
+                              BlockState target = schematicWorld.getBlockState(pos);
+                              if (!isBuildable(target)) {
+                                  continue;
+                              }
+                              if (level.getBlockState(pos).getBlock() == target.getBlock()) {
+                                  continue;
+                              }
+                              Item item = target.getBlock().asItem();
+                              if (item == Items.AIR) {
+                                  continue;
+                              }
+                              needed.merge(item, 1, Integer::sum);
+                          }
+                      }
+                  }
+
+                  Map<Item, Integer> have = new LinkedHashMap<>();
+                  Inventory inv = mc.player.getInventory();
+                  for (int i = 0; i < 36; i++) {
+                      ItemStack stack = inv.getItem(i);
+                      if (!stack.isEmpty()) {
+                          have.merge(stack.getItem(), stack.getCount(), Integer::sum);
+                      }
+                  }
+                  for (Map.Entry<Item, Integer> e : needed.entrySet()) {
+                      int lack = e.getValue() - have.getOrDefault(e.getKey(), 0);
+                      if (lack > 0) {
+                          missing.put(e.getKey(), lack);
+                      }
+                  }
+              }
+
+              // ------------------------------------------------------------------ tick
+
+              public void tick(Minecraft mc) {
+                  if (!running) {
+                      return;
+                  }
+                  LocalPlayer player = mc.player;
+                  ClientLevel level = mc.level;
+                  if (player == null || level == null || mc.gameMode == null) {
+                      running = false;
+                      return;
+                  }
+                  if (selected == null
+                      || !DataManager.getSchematicPlacementManager().getAllSchematicsPlacements().contains(selected)) {
+                      stop("Estrutura removida do Litematica. Parado.");
+                      return;
+                  }
+                  WorldSchematic schematicWorld = SchematicWorldHandler.getSchematicWorld();
+                  var box = selected.getEclosingBox();
+                  if (schematicWorld == null || box == null) {
+                      return;
+                  }
+
+                  if (warnCooldown > 0) {
+                      warnCooldown--;
+                  }
+                  if (--cooldown > 0) {
+                      return;
+                  }
+                  cooldown = delayTicks;
+
+                  // Pontos de coleta (reach) em volta do jogador
+                  Vec3 eye = player.getEyePosition();
+                  int r = (int) Math.ceil(REACH);
+                  BlockPos base = player.blockPosition();
+                  List<BlockPos> candidates = new ArrayList<>();
+                  for (int dx = -r; dx <= r; dx++) {
+                      for (int dy = -r; dy <= r; dy++) {
+                          for (int dz = -r; dz <= r; dz++) {
+                              BlockPos p = base.offset(dx, dy, dz);
+                              if (p.getX() < box.minX || p.getX() > box.maxX
+                                  || p.getY() < box.minY || p.getY() > box.maxY
+                                  || p.getZ() < box.minZ || p.getZ() > box.maxZ) {
+                                  continue;
+                              }
+                              if (eye.distanceToSqr(Vec3.atCenterOf(p)) > REACH * REACH) {
+                                  continue;
+                              }
+                              candidates.add(p);
+                          }
+                      }
+                  }
+                  // De baixo para cima (sempre há apoio), depois o mais próximo primeiro
+                  candidates.sort(Comparator
+                      .comparingInt(BlockPos::getY)
+                      .thenComparingDouble(p -> eye.distanceToSqr(Vec3.atCenterOf(p))));
+
+                  blockedNow.clear();
+                  boolean anyPending = false;
+                  int placed = 0;
+                  Inventory inv = player.getInventory();
+
+                  for (BlockPos pos : candidates) {
+                      BlockState target = schematicWorld.getBlockState(pos);
+                      if (!isBuildable(target)) {
+                          continue;
+                      }
+                      BlockState current = level.getBlockState(pos);
+                      if (current.getBlock() == target.getBlock()) {
+                          continue;
+                      }
+                      if (!current.canBeReplaced()) {
+                          continue; // há outro bloco no lugar; não mexemos
+                      }
+                      Item item = target.getBlock().asItem();
+                      if (item == Items.AIR) {
+                          continue;
+                      }
+                      anyPending = true;
+
+                      if (!level.isUnobstructed(target, pos, CollisionContext.empty())) {
+                          continue; // jogador/entidade no caminho
+                      }
+                      Direction supportDir = findSupport(level, pos);
+                      if (supportDir == null) {
+                          continue; // ainda sem bloco vizinho para clicar
+                      }
+
+                      int slot = findSlot(inv, item);
+                      if (slot < 0) {
+                          blockedNow.add(item);
+                          continue;
+                      }
+                      if (slot >= 9) {
+                          // Troca o item do inventário com a hotbar selecionada e coloca no próximo ciclo
+                          int hotbar = inv.getSelectedSlot();
+                          mc.gameMode.handleInventoryMouseClick(
+                              player.inventoryMenu.containerId, slot, hotbar, ClickType.SWAP, player);
+                          cooldown = 1;
+                          return;
+                      }
+                      inv.setSelectedSlot(slot);
+
+                      BlockPos clickPos = pos.relative(supportDir);
+                      Direction face = supportDir.getOpposite();
+                      Vec3 hit = Vec3.atCenterOf(clickPos)
+                          .add(face.getStepX() * 0.5, face.getStepY() * 0.5, face.getStepZ() * 0.5);
+                      InteractionResult result = mc.gameMode.useItemOn(
+                          player, InteractionHand.MAIN_HAND, new BlockHitResult(hit, face, clickPos, false));
+                      if (result.consumesAction()) {
+                          player.swing(InteractionHand.MAIN_HAND);
+                          placed++;
+                          placedTotal++;
+                          if (placed >= blocksPerCycle) {
+                              break;
+                          }
+                      }
+                  }
+
+                  if (!blockedNow.isEmpty()) {
+                      status = "Faltando blocos no inventário!";
+                      if (warnCooldown == 0) {
+                          warnCooldown = 60;
+                          StringBuilder sb = new StringBuilder("Faltando: ");
+                          boolean first = true;
+                          for (Item it : blockedNow) {
+                              if (!first) {
+                                  sb.append(", ");
+                              }
+                              sb.append(nameOf(it).getString());
+                              first = false;
+                          }
+                          player.displayClientMessage(Component.literal(sb.toString()), true);
+                      }
+                  } else if (placed > 0) {
+                      status = "Construindo: " + selected.getName() + " (" + placedTotal + " colocados)";
+                  } else if (!anyPending) {
+                      status = "Nada para colocar ao alcance. Aproxime-se da estrutura.";
+                  }
+
+                  if (--refreshCooldown <= 0) {
+                      refreshCooldown = 40;
+                      refreshCounts(mc);
+                      if (!anyPending && needed.isEmpty()) {
+                          stop("Construção concluída! " + placedTotal + " blocos colocados.");
+                      }
+                  }
+              }
+
+              // ------------------------------------------------------------------ utilidades
+
+              private static boolean isBuildable(BlockState state) {
+                  return !state.isAir() && !(state.getBlock() instanceof LiquidBlock);
+              }
+
+              /** Retorna o índice (0-35) do primeiro slot com o item, preferindo a hotbar. */
+              private static int findSlot(Inventory inv, Item item) {
+                  for (int i = 0; i < 36; i++) {
+                      ItemStack stack = inv.getItem(i);
+                      if (!stack.isEmpty() && stack.getItem() == item) {
+                          return i;
+                      }
+                  }
+                  return -1;
+              }
+
+              /** Direção (a partir de pos) de um vizinho sólido em que dá para clicar. */
+              private static Direction findSupport(ClientLevel level, BlockPos pos) {
+                  Direction[] order = {
+                      Direction.DOWN, Direction.NORTH, Direction.SOUTH, Direction.EAST, Direction.WEST, Direction.UP
+                  };
+                  for (Direction d : order) {
+                      BlockState st = level.getBlockState(pos.relative(d));
+                      if (st.isAir() || st.canBeReplaced() || !st.getFluidState().isEmpty()) {
+                          continue;
+                      }
+                      if (isInteractive(st)) {
+                          continue; // evita abrir baús, portas, etc. em vez de colocar o bloco
+                      }
+                      return d;
+                  }
+                  return null;
+              }
+
+              private static boolean isInteractive(BlockState st) {
+                  if (st.hasBlockEntity()) {
+                      return true;
+                  }
+                  var b = st.getBlock();
+                  return b instanceof CraftingTableBlock || b instanceof DoorBlock || b instanceof TrapDoorBlock
+                      || b instanceof FenceGateBlock || b instanceof ButtonBlock || b instanceof LeverBlock
+                      || b instanceof BedBlock || b instanceof AnvilBlock;
+              }
+
+              public static Component nameOf(Item item) {
+                  return item.getDefaultInstance().getHoverName();
+              }
+
+              private static void message(Minecraft mc, String text) {
+                  if (mc != null && mc.player != null) {
+                      mc.player.displayClientMessage(Component.literal("[AutoBuild] " + text), false);
+                  }
+              }
+          }
+          AUTOBUILD_EOF
+          cat > src/main/java/com/example/autobuild/AutoBuildScreen.java <<'AUTOBUILD_EOF'
+          package com.example.autobuild;
+
+          import fi.dy.masa.litematica.data.DataManager;
+          import fi.dy.masa.litematica.schematic.placement.SchematicPlacement;
+          import net.minecraft.ChatFormatting;
+          import net.minecraft.client.gui.components.Button;
+          import net.minecraft.client.gui.components.StringWidget;
+          import net.minecraft.client.gui.screens.Screen;
+          import net.minecraft.network.chat.Component;
+          import net.minecraft.world.item.Item;
+
+          import java.util.ArrayList;
+          import java.util.List;
+          import java.util.Map;
+
+          /**
+           * Menu do AutoBuild: escolha da estrutura, iniciar/parar e lista de blocos faltando.
+           * Abra com o comando /autobuild.
+           */
+          public class AutoBuildScreen extends Screen {
+
+              private static final int MISSING_LINES = 10;
+
+              private int page = 0;
+              private int ticks = 0;
+
+              private StringWidget statusLine;
+              private StringWidget countsLine;
+              private final List<StringWidget> missingLines = new ArrayList<>();
+              private Button toggleButton;
+
+              public AutoBuildScreen() {
+                  super(Component.literal("AutoBuild - Litematica"));
+              }
+
+              @Override
+              public boolean isPauseScreen() {
+                  return false; // a construção continua em singleplayer enquanto o menu está aberto
+              }
+
+              @Override
+              protected void init() {
+                  AutoBuilder builder = AutoBuilder.INSTANCE;
+                  missingLines.clear();
+
+                  int left = 20;
+                  int top = 16;
+                  int colW = 200;
+                  int rightX = left + colW + 20;
+                  int rightW = Math.max(160, this.width - rightX - 20);
+
+                  addRenderableWidget(new StringWidget(left, top, this.width - 40, 12, this.title, this.font).alignLeft());
+
+                  // ---------------- coluna esquerda: estruturas
+                  addRenderableWidget(new StringWidget(left, top + 20, colW, 12,
+                      Component.literal("Estruturas carregadas no Litematica:"), this.font).alignLeft());
+
+                  List<SchematicPlacement> placements =
+                      DataManager.getSchematicPlacementManager().getAllSchematicsPlacements();
+
+                  int listTop = top + 36;
+                  int rowH = 22;
+                  int perPage = Math.max(3, (this.height - listTop - 50) / rowH);
+                  int pages = Math.max(1, (placements.size() + perPage - 1) / perPage);
+                  page = Math.min(page, pages - 1);
+
+                  if (placements.isEmpty()) {
+                      addRenderableWidget(new StringWidget(left, listTop, colW, 12,
+                          Component.literal("Nenhuma. Carregue uma .litematic no Litematica (tecla M).")
+                              .withStyle(ChatFormatting.YELLOW), this.font).alignLeft());
+                  }
+
+                  for (int i = 0; i < perPage; i++) {
+                      int index = page * perPage + i;
+                      if (index >= placements.size()) {
+                          break;
+                      }
+                      SchematicPlacement placement = placements.get(index);
+                      boolean isSelected = placement == builder.selected;
+                      String label = (isSelected ? "> " : "") + placement.getName()
+                          + (placement.isEnabled() ? "" : " (desativada)");
+                      addRenderableWidget(Button.builder(Component.literal(label), b -> {
+                              builder.select(placement, this.minecraft);
+                              rebuildWidgets();
+                          })
+                          .bounds(left, listTop + i * rowH, colW, 20)
+                          .build());
+                  }
+
+                  if (pages > 1) {
+                      int navY = this.height - 44;
+                      addRenderableWidget(Button.builder(Component.literal("<"), b -> {
+                              page = Math.max(0, page - 1);
+                              rebuildWidgets();
+                          }).bounds(left, navY, 40, 20).build());
+                      addRenderableWidget(new StringWidget(left + 45, navY + 4, colW - 90, 12,
+                          Component.literal((page + 1) + " / " + pages), this.font));
+                      addRenderableWidget(Button.builder(Component.literal(">"), b -> {
+                              page = Math.min(pages - 1, page + 1);
+                              rebuildWidgets();
+                          }).bounds(left + colW - 40, navY, 40, 20).build());
+                  }
+
+                  // ---------------- coluna direita: estado
+                  int y = top + 20;
+                  statusLine = addRenderableWidget(new StringWidget(rightX, y, rightW, 12, Component.empty(), this.font).alignLeft());
+                  y += 16;
+                  countsLine = addRenderableWidget(new StringWidget(rightX, y, rightW, 12, Component.empty(), this.font).alignLeft());
+                  y += 20;
+
+                  toggleButton = addRenderableWidget(Button.builder(Component.empty(), b -> {
+                          if (builder.running) {
+                              builder.stop("Parado pelo jogador.");
+                          } else {
+                              builder.start(this.minecraft);
+                          }
+                          updateTexts();
+                      })
+                      .bounds(rightX, y, 120, 20)
+                      .build());
+                  addRenderableWidget(Button.builder(Component.literal("Atualizar contagem"), b -> {
+                          builder.refreshCounts(this.minecraft);
+                          updateTexts();
+                      })
+                      .bounds(rightX + 126, y, 130, 20)
+                      .build());
+                  y += 30;
+
+                  addRenderableWidget(new StringWidget(rightX, y, rightW, 12,
+                      Component.literal("Blocos que faltam no seu inventário:").withStyle(ChatFormatting.GOLD),
+                      this.font).alignLeft());
+                  y += 14;
+                  for (int i = 0; i < MISSING_LINES; i++) {
+                      missingLines.add(addRenderableWidget(
+                          new StringWidget(rightX, y + i * 12, rightW, 12, Component.empty(), this.font).alignLeft()));
+                  }
+
+                  addRenderableWidget(Button.builder(Component.literal("Fechar"), b -> onClose())
+                      .bounds(this.width - 100, this.height - 30, 80, 20)
+                      .build());
+
+                  updateTexts();
+              }
+
+              private void updateTexts() {
+                  AutoBuilder builder = AutoBuilder.INSTANCE;
+
+                  Component status = Component.literal(builder.status);
+                  if (!builder.blockedNow.isEmpty()) {
+                      status = status.copy().withStyle(ChatFormatting.RED);
+                  } else if (builder.running) {
+                      status = status.copy().withStyle(ChatFormatting.GREEN);
+                  }
+                  statusLine.setMessage(status);
+
+                  int totalNeeded = builder.needed.values().stream().mapToInt(Integer::intValue).sum();
+                  countsLine.setMessage(Component.literal(
+                      "Restam " + totalNeeded + " blocos | colocados: " + builder.placedTotal));
+
+                  toggleButton.setMessage(Component.literal(builder.running ? "Parar" : "Iniciar"));
+
+                  int i = 0;
+                  for (Map.Entry<Item, Integer> e : builder.missing.entrySet()) {
+                      if (i >= MISSING_LINES) {
+                          break;
+                      }
+                      missingLines.get(i++).setMessage(Component.literal(
+                          "- " + AutoBuilder.nameOf(e.getKey()).getString() + ": faltam " + e.getValue())
+                          .withStyle(ChatFormatting.RED));
+                  }
+                  if (builder.missing.size() > MISSING_LINES && MISSING_LINES > 0) {
+                      missingLines.get(MISSING_LINES - 1).setMessage(Component.literal(
+                          "... e mais " + (builder.missing.size() - MISSING_LINES + 1) + " tipos de bloco")
+                          .withStyle(ChatFormatting.RED));
+                  }
+                  if (builder.selected != null && builder.missing.isEmpty() && i == 0) {
+                      missingLines.get(0).setMessage(Component.literal("Nada faltando.").withStyle(ChatFormatting.GREEN));
+                      i = 1;
+                  }
+                  for (; i < MISSING_LINES; i++) {
+                      missingLines.get(i).setMessage(Component.empty());
+                  }
+              }
+
+              @Override
+              public void tick() {
+                  super.tick();
+                  if (++ticks % 20 == 0) {
+                      if (!AutoBuilder.INSTANCE.running) {
+                          AutoBuilder.INSTANCE.refreshCounts(this.minecraft);
+                      }
+                      updateTexts();
+                  } else if (ticks % 5 == 0) {
+                      updateTexts();
+                  }
+              }
+          }
+          AUTOBUILD_EOF
+
+      - name: Baixar Litematica e MaLiLib para 26.1.1
+        working-directory: proj
+        run: |
+          set -e
+          for p in litematica malilib; do
+            url=$(curl -sfG "https://api.modrinth.com/v2/project/$p/version" \
+              --data-urlencode 'game_versions=["26.1.1"]' \
+              --data-urlencode 'loaders=["fabric"]' \
+              | jq -r '.[0] | (.files | map(select(.primary))[0].url // .files[0].url)')
+            echo "$p -> $url"
+            if [ -z "$url" ] || [ "$url" = "null" ]; then echo "Nao achei $p para 26.1.1"; exit 1; fi
+            curl -sfL "$url" -o "libs/$p.jar"
+          done
+          ls -l libs
+
+      - name: Compilar
+        working-directory: proj
+        run: gradle build --no-daemon --stacktrace
+
+      - name: Enviar o mod pronto
+        uses: actions/upload-artifact@v4
+        with:
+          name: autobuild-mod
+          path: proj/build/libs/autobuild-1.0.0.jar
